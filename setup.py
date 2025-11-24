@@ -1,6 +1,6 @@
 import torch
 import os
-from tokens import VOCAB_SIZE, SEQ_LENGTH
+from tokens import VOCAB_SIZE, BOARD_SIZE
 from model import GPTConfig, GPT
 
 
@@ -17,11 +17,11 @@ torch.backends.cudnn.allow_tf32 = True
 def init_model():
     print("Initializing a new model from scratch")
     config = GPTConfig(
-        block_size=SEQ_LENGTH,
-        vocab_size=VOCAB_SIZE,
+        block_size=BOARD_SIZE,  # 9 squares on the board
+        vocab_size=VOCAB_SIZE,  # 3 tokens: empty, X, O
         n_layer=1,
         n_head=1,
-        n_embd=14,
+        n_embd=12,  # Must be divisible by n_head and even for 2D pos encoding
         dropout=0.0,
         bias=False,
     )

@@ -17,7 +17,9 @@ class LayerNorm(nn.Module):
         return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
 
-class CausalSelfAttention(nn.Module):
+class SelfAttention(nn.Module):
+    """Non-causal self-attention for processing the entire board at once."""
+
     def __init__(self, config):
         super().__init__()
         assert config.n_embd % config.n_head == 0
@@ -36,13 +38,14 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        # Non-causal attention: all positions can attend to all other positions
         y = torch.nn.functional.scaled_dot_product_attention(
             q,
             k,
             v,
             attn_mask=None,
             dropout_p=self.dropout if self.training else 0,
-            is_causal=True,
+            is_causal=False,
         )
         y = y.transpose(1, 2).contiguous().view(B, T, C)
         return self.resid_dropout(self.c_proj(y))
@@ -68,7 +71,7 @@ class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
+        self.attn = SelfAttention(config)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
@@ -80,11 +83,11 @@ class Block(nn.Module):
 
 @dataclass
 class GPTConfig:
-    block_size: int = 10
-    vocab_size: int = 14
+    block_size: int = 9        # 9 squares on a 3x3 board
+    vocab_size: int = 3        # 3 tokens: empty (0), X (1), O (2)
     n_layer: int = 1
     n_head: int = 1
-    n_embd: int = 12
+    n_embd: int = 12           # Must be divisible by n_head
     dropout: float = 0.0
     bias: bool = False
 
@@ -96,23 +99,26 @@ class GPT(nn.Module):
         assert config.block_size is not None
         self.config = config
 
+        # Token embeddings: one-hot vectors projected to n_embd
+        # Token 0 (Empty) -> [1, 0, 0], Token 1 (X) -> [0, 1, 0], Token 2 (O) -> [0, 0, 1]
+        # We project these 3-dimensional one-hot vectors to n_embd dimensions
+        self.token_proj = nn.Linear(config.vocab_size, config.n_embd, bias=False)
+
+        # 2D positional encoding: separate embeddings for row and column
+        # Each position on the 3x3 board has a row (0-2) and column (0-2)
+        self.row_emb = nn.Embedding(3, config.n_embd // 2)
+        self.col_emb = nn.Embedding(3, config.n_embd // 2)
+
         self.transformer = nn.ModuleDict(
             dict(
-                wte=nn.Embedding(config.vocab_size, config.n_embd),
-                wpe=nn.Embedding(config.block_size, config.n_embd),
                 drop=nn.Dropout(config.dropout),
                 h=nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
                 ln_f=LayerNorm(config.n_embd, bias=config.bias),
             )
         )
+
+        # Output head: predicts logits for each of the 3 token classes at each position
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        # with weight tying when using torch.compile() some warnings get generated:
-        # "UserWarning: functional_call was passed multiple values for tied weights.
-        # This behavior is deprecated and will be an error in future versions"
-        # not 100% sure what this is, so far seems to be harmless. TODO investigate
-        self.transformer.wte.weight = (
-            self.lm_head.weight
-        )  # https://paperswithcode.com/method/weight-tying
 
         # init all weights
         self.apply(self._init_weights)
@@ -129,13 +135,13 @@ class GPT(nn.Module):
     def get_num_params(self, non_embedding=True):
         """
         Return the number of parameters in the model.
-        For non-embedding count (default), the position embeddings get subtracted.
-        The token embeddings would too, except due to the parameter sharing these
-        params are actually used as weights in the final layer, so we include them.
+        For non-embedding count (default), the 2D positional embeddings
+        (row_emb and col_emb) are subtracted.
         """
         n_params = sum(p.numel() for p in self.parameters())
         if non_embedding:
-            n_params -= self.transformer.wpe.weight.numel()
+            n_params -= self.row_emb.weight.numel()
+            n_params -= self.col_emb.weight.numel()
         return n_params
 
     def _init_weights(self, module):
@@ -146,33 +152,75 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    def _get_token_embeddings(self, idx):
+        """Convert token indices to one-hot embeddings and project to n_embd."""
+        device = idx.device
+        # Create one-hot encoding: (batch, 9) -> (batch, 9, 3)
+        one_hot = F.one_hot(idx, num_classes=self.config.vocab_size).float()
+        # Project to embedding dimension: (batch, 9, 3) -> (batch, 9, n_embd)
+        return self.token_proj(one_hot)
+
+    def _get_2d_positional_encoding(self, device):
+        """Create 2D positional encoding for a 3x3 board."""
+        # For a 3x3 board, positions 0-8 map to:
+        # Position: 0 1 2 3 4 5 6 7 8
+        # Row:      0 0 0 1 1 1 2 2 2
+        # Col:      0 1 2 0 1 2 0 1 2
+        positions = torch.arange(9, device=device)
+        rows = positions // 3  # Integer division for row index
+        cols = positions % 3   # Modulo for column index
+
+        # Get row and column embeddings
+        row_emb = self.row_emb(rows)  # (9, n_embd // 2)
+        col_emb = self.col_emb(cols)  # (9, n_embd // 2)
+
+        # Concatenate to form full positional embedding
+        pos_emb = torch.cat([row_emb, col_emb], dim=-1)  # (9, n_embd)
+        return pos_emb
+
     def forward(self, idx, targets=None):
+        """
+        Forward pass for board state prediction.
+
+        Args:
+            idx: (batch, 9) tensor of token indices representing current board state
+            targets: (batch, 9) tensor of token indices representing target board state
+
+        Returns:
+            logits: (batch, 9, 3) tensor of logits for each position's token prediction
+            loss: cross-entropy loss if targets provided, else None
+        """
         device = idx.device
         b, t = idx.size()
         assert (
-            t <= self.config.block_size
-        ), f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
-        pos = torch.arange(0, t, dtype=torch.long, device=device)  # shape (t)
+            t == self.config.block_size
+        ), f"Input must have exactly {self.config.block_size} positions, got {t}"
 
-        # forward the GPT model itself
-        tok_emb = self.transformer.wte(idx)  # token embeddings of shape (b, t, n_embd)
-        pos_emb = self.transformer.wpe(pos)  # position embeddings of shape (t, n_embd)
+        # Get token embeddings (one-hot projected to n_embd)
+        tok_emb = self._get_token_embeddings(idx)  # (b, 9, n_embd)
+
+        # Get 2D positional encoding
+        pos_emb = self._get_2d_positional_encoding(device)  # (9, n_embd)
+
+        # Combine token and positional embeddings
         x = self.transformer.drop(tok_emb + pos_emb)
+
+        # Pass through transformer blocks
         for block in self.transformer.h:
             x = block(x)
         x = self.transformer.ln_f(x)
 
+        # Project to output logits: (b, 9, n_embd) -> (b, 9, 3)
+        logits = self.lm_head(x)
+
         if targets is not None:
-            # if we are given some desired targets also calculate the loss
-            logits = self.lm_head(x)
+            # Calculate cross-entropy loss for board state prediction
+            # logits: (b, 9, 3) -> (b*9, 3)
+            # targets: (b, 9) -> (b*9,)
             loss = F.cross_entropy(
                 logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1
             )
         else:
-            # inference-time mini-optimization: only forward the lm_head on the very last position
-            logits = self.lm_head(
-                x[:, [-1], :]
-            )  # note: using list [-1] to preserve the time dim
             loss = None
 
         return logits, loss
@@ -210,32 +258,64 @@ class GPT(nn.Module):
         return optimizer
 
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+    def predict_next_board(self, idx, temperature=1.0):
         """
-        Take a conditioning sequence of indices idx (LongTensor of shape (b,t)) and complete
-        the sequence max_new_tokens times, feeding the predictions back into the model each time.
-        Most likely you'll want to make sure to be in model.eval() mode of operation for this.
-        """
-        for _ in range(max_new_tokens):
-            # if the sequence context is growing too long we must crop it at block_size
-            idx_cond = (
-                idx
-                if idx.size(1) <= self.config.block_size
-                else idx[:, -self.config.block_size :]
-            )
-            # forward the model to get the logits for the index in the sequence
-            logits, _ = self(idx_cond)
-            # pluck the logits at the final step and scale by desired temperature
-            logits = logits[:, -1, :] / temperature
-            # optionally crop the logits to only the top k options
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float("Inf")
-            # apply softmax to convert logits to (normalized) probabilities
-            probs = F.softmax(logits, dim=-1)
-            # sample from the distribution
-            idx_next = torch.multinomial(probs, num_samples=1)
-            # append sampled index to the running sequence and continue
-            idx = torch.cat((idx, idx_next), dim=1)
+        Given a current board state, predict the next board state.
 
-        return idx
+        Args:
+            idx: (batch, 9) tensor of token indices representing current board state
+            temperature: Temperature for sampling (default: 1.0)
+
+        Returns:
+            next_board: (batch, 9) tensor of predicted token indices for next board state
+        """
+        # Forward pass to get logits for all positions
+        logits, _ = self(idx)  # (batch, 9, 3)
+
+        # Apply temperature scaling
+        logits = logits / temperature
+
+        # Sample from the distribution at each position
+        # Reshape for multinomial: (batch * 9, 3)
+        b = logits.size(0)
+        probs = F.softmax(logits.view(-1, logits.size(-1)), dim=-1)
+        next_tokens = torch.multinomial(probs, num_samples=1)
+
+        # Reshape back to (batch, 9)
+        next_board = next_tokens.view(b, 9)
+
+        return next_board
+
+    @torch.no_grad()
+    def predict_move(self, idx, player_token, temperature=1.0):
+        """
+        Given a current board state and the player to move, predict the best move.
+        This is a convenience method that finds the position where an empty square
+        should become the player's token.
+
+        Args:
+            idx: (batch, 9) tensor of token indices representing current board state
+            player_token: Token value for the player making the move (1 for X, 2 for O)
+            temperature: Temperature for sampling (default: 1.0)
+
+        Returns:
+            move_positions: (batch,) tensor of position indices (0-8) for the predicted move
+        """
+        # Get logits for all positions
+        logits, _ = self(idx)  # (batch, 9, 3)
+
+        # We want to find positions that should change from EMPTY to player_token
+        # Get the logits for the player_token class at each position
+        player_logits = logits[:, :, player_token]  # (batch, 9)
+
+        # Mask out positions that are already occupied (not EMPTY)
+        empty_mask = (idx == 0)  # (batch, 9) - True where empty
+        masked_logits = player_logits.clone()
+        masked_logits[~empty_mask] = -1e9  # Use large negative instead of -inf for numerical stability
+
+        # Apply temperature and sample
+        masked_logits = masked_logits / temperature
+        probs = F.softmax(masked_logits, dim=-1)
+        move_positions = torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+        return move_positions
