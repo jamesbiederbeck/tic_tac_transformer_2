@@ -99,9 +99,9 @@ class GPT(nn.Module):
         assert config.block_size is not None
         self.config = config
 
-        # Token embeddings: 3x3 identity matrix (one-hot vectors)
+        # Token embeddings: one-hot vectors projected to n_embd
         # Token 0 (Empty) -> [1, 0, 0], Token 1 (X) -> [0, 1, 0], Token 2 (O) -> [0, 0, 1]
-        # We project this to n_embd dimensions
+        # We project these 3-dimensional one-hot vectors to n_embd dimensions
         self.token_proj = nn.Linear(config.vocab_size, config.n_embd, bias=False)
 
         # 2D positional encoding: separate embeddings for row and column
@@ -135,7 +135,8 @@ class GPT(nn.Module):
     def get_num_params(self, non_embedding=True):
         """
         Return the number of parameters in the model.
-        For non-embedding count (default), the position embeddings get subtracted.
+        For non-embedding count (default), the 2D positional embeddings
+        (row_emb and col_emb) are subtracted.
         """
         n_params = sum(p.numel() for p in self.parameters())
         if non_embedding:
@@ -310,7 +311,7 @@ class GPT(nn.Module):
         # Mask out positions that are already occupied (not EMPTY)
         empty_mask = (idx == 0)  # (batch, 9) - True where empty
         masked_logits = player_logits.clone()
-        masked_logits[~empty_mask] = float('-inf')
+        masked_logits[~empty_mask] = -1e9  # Use large negative instead of -inf for numerical stability
 
         # Apply temperature and sample
         masked_logits = masked_logits / temperature
